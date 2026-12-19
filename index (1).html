@@ -1,0 +1,551 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, user-scalable=no">
+<title>WOMBROT - early test v0.1</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #05080b; overflow: hidden; font-family: system-ui, sans-serif; color: #eef4f6; }
+  #info { position: fixed; top: 12px; left: 12px; right: 12px; max-width: 520px; background: rgba(15,23,28,0.88); border: 1px solid #243540; border-radius: 12px; padding: 12px 14px; font-size: 14px; line-height: 1.45; z-index: 5; }
+  #info b { color: #4fe0c8; }
+  #debug { position: fixed; bottom: 12px; left: 12px; background: rgba(0,0,0,0.7); padding: 6px 10px; border-radius: 8px; font: 12px/1.4 monospace; z-index: 5; white-space: pre; }
+  #touch { position: fixed; bottom: 70px; right: 16px; display: none; gap: 12px; z-index: 5; }
+  #touch button { width: 76px; height: 76px; border-radius: 50%; border: 2px solid #4fe0c8; background: rgba(15,23,28,0.85); color: #eef4f6; font-size: 15px; font-weight: 700; touch-action: none; }
+</style>
+<!-- Where the 3D engine (three.js) is downloaded from. Nothing to install. -->
+<script type="importmap">
+{ "imports": {
+  "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+  "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"
+} }
+</script>
+</head>
+<body>
+<div id="info"><b>WOMBROT</b> early test v0.1 · The Hatchery<br>
+<b>Quest:</b> press ENTER VR. Move only with your arms: push the floor and walls, then let go to fling.<br>
+<b>Phone/tablet:</b> drag to look, hold ▲ to walk, tap JUMP. <b>PC:</b> WASD + drag mouse, Space to jump.</div>
+<div id="debug">loading...</div>
+<div id="touch"><button id="bWalk">▲</button><button id="bJump">JUMP</button></div>
+
+<script>
+  // Catches errors so they show on screen (and in VR on your left wrist).
+  window.__errs = [];
+  window.onerror = function (msg) {
+    window.__errs.push(String(msg));
+    document.getElementById('debug').textContent = 'ERROR: ' + msg;
+  };
+</script>
+
+<script type="module">
+import * as THREE from 'three';
+import { VRButton } from 'three/addons/webxr/VRButton.js';
+
+// =====================================================================
+// SETTINGS - safe to change! Try different numbers and see what happens.
+// =====================================================================
+const CONFIG = {
+  gravity: 9.8,          // how fast you fall
+  handRadius: 0.07,      // size of your hand's "touch ball" in meters
+  throwBoost: 1.15,      // extra speed when you fling yourself
+  maxSpeed: 7,           // fastest you can fly (meters per second)
+  releaseDistance: 0.04, // how far you lift a hand off a surface to let go
+  bounceStrength: 6,     // how hard the orange bounce pad launches you
+  flatWalkSpeed: 2.2,    // walking speed in phone/PC test mode
+  flatJumpSpeed: 4.2,    // jump strength in phone/PC test mode
+  lampBrightness: 30,    // main ceiling light
+};
+
+// ---------- Debug text (bottom-left on screen, left wrist in VR) ----------
+const errors = window.__errs;
+window.addEventListener('unhandledrejection', (e) => errors.push(String(e.reason)));
+const debugEl = document.getElementById('debug');
+
+// ---------- Renderer, scene, camera ----------
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+renderer.setSize(window.innerWidth, window.innerHeight);
+renderer.xr.enabled = true;
+renderer.xr.setReferenceSpaceType('local-floor');
+if (renderer.xr.setFoveation) renderer.xr.setFoveation(1);
+document.body.appendChild(renderer.domElement);
+document.body.appendChild(VRButton.createButton(renderer));
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x05080b);
+scene.fog = new THREE.Fog(0x05080b, 5, 20);
+
+const camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.05, 60);
+// The "rig" is you. Moving the rig moves the player.
+const rig = new THREE.Group();
+rig.add(camera);
+scene.add(rig);
+const SPAWN = new THREE.Vector3(0, 0, 5);
+rig.position.copy(SPAWN);
+
+window.addEventListener('resize', () => {
+  camera.aspect = window.innerWidth / window.innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(window.innerWidth, window.innerHeight);
+});
+
+// ---------- Lights ----------
+scene.add(new THREE.HemisphereLight(0x7fb0c0, 0x1a1012, 1.0));
+const lamp = new THREE.PointLight(0xffe0b0, CONFIG.lampBrightness, 16, 2);
+lamp.position.set(0, 3.8, 1);
+scene.add(lamp);
+const tankLight = new THREE.PointLight(0x4fe0c8, 10, 9, 2);
+tankLight.position.set(-4.6, 2.2, 0);
+scene.add(tankLight);
+const redLight = new THREE.PointLight(0xff2a2a, 8, 9, 2);
+redLight.position.set(0, 3.0, -8.6);
+scene.add(redLight);
+
+// ---------- Materials ----------
+const M = (color, emissive = 0x000000, ei = 0) =>
+  new THREE.MeshLambertMaterial({ color, emissive, emissiveIntensity: ei });
+const floorMat = M(0x1f2a30);
+const wallMat = M(0x2a363d);
+const ceilMat = M(0x161e23);
+const metalMat = M(0x3b4a55);
+const crateMat = M(0x4a5866);
+const iceMat = M(0x9fd8ff, 0x3a7fb0, 0.5);
+const bounceMat = M(0xff7a2e, 0xff5a10, 0.9);
+const glassMat = new THREE.MeshLambertMaterial({ color: 0x6fd3e0, emissive: 0x1f6f70, emissiveIntensity: 0.5, transparent: true, opacity: 0.25, depthWrite: false, side: THREE.DoubleSide });
+const fogGlassMat = new THREE.MeshLambertMaterial({ color: 0x9fb1bb, emissive: 0x30404a, emissiveIntensity: 0.6, transparent: true, opacity: 0.85, side: THREE.DoubleSide });
+
+// ---------- Collision world: every solid thing is a box ----------
+// kind: 'normal', 'slippery' (ice) or 'bouncy' (launch pad)
+const colliders = [];
+function addBox(x, y, z, w, h, d, material, kind = 'normal', visible = true) {
+  const mesh = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), material);
+  mesh.position.set(x, y, z);
+  mesh.visible = visible;
+  scene.add(mesh);
+  colliders.push({
+    min: new THREE.Vector3(x - w / 2, y - h / 2, z - d / 2),
+    max: new THREE.Vector3(x + w / 2, y + h / 2, z + d / 2),
+    kind,
+  });
+  return mesh;
+}
+function addDecor(geometry, material, x, y, z) {
+  const mesh = new THREE.Mesh(geometry, material);
+  mesh.position.set(x, y, z);
+  scene.add(mesh);
+  return mesh;
+}
+
+// Text signs drawn on a canvas
+function makeSign(text, width, height, color = '#4fe0c8', bg = '#0b1216') {
+  const c = document.createElement('canvas');
+  c.width = 512; c.height = Math.round(512 * height / width);
+  const g = c.getContext('2d');
+  g.fillStyle = bg; g.fillRect(0, 0, c.width, c.height);
+  g.strokeStyle = color; g.lineWidth = 8; g.strokeRect(6, 6, c.width - 12, c.height - 12);
+  g.fillStyle = color; g.textAlign = 'center'; g.textBaseline = 'middle';
+  g.font = `bold ${Math.round(c.height * 0.38)}px sans-serif`;
+  g.fillText(text, c.width / 2, c.height / 2);
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return new THREE.Mesh(new THREE.PlaneGeometry(width, height), new THREE.MeshBasicMaterial({ map: tex }));
+}
+
+// ===== THE HATCHERY ROOM (14m wide, 20m long, 4.2m high) =====
+addBox(0, -0.25, 0, 14, 0.5, 20, floorMat);   // floor
+addBox(0, 4.45, 0, 14, 0.5, 20, ceilMat);     // ceiling
+addBox(-7.25, 2.1, 0, 0.5, 4.2, 20, wallMat); // left wall
+addBox(7.25, 2.1, 0, 0.5, 4.2, 20, wallMat);  // right wall
+addBox(0, 2.1, -10.25, 14, 4.2, 0.5, wallMat); // back wall
+addBox(0, 2.1, 10.25, 14, 4.2, 0.5, wallMat);  // front wall
+
+// Floor lines
+const lineMat = new THREE.MeshBasicMaterial({ color: 0x24343d });
+for (let z = -8; z <= 8; z += 2) {
+  const l = addDecor(new THREE.PlaneGeometry(14, 0.04), lineMat, 0, 0.002, z);
+  l.rotation.x = -Math.PI / 2;
+}
+
+// Ceiling lamp panels
+const lampPanelMat = new THREE.MeshBasicMaterial({ color: 0xfff1d6 });
+const lampPanel = addDecor(new THREE.BoxGeometry(1.4, 0.05, 0.5), lampPanelMat, 0, 4.18, 1);
+addDecor(new THREE.BoxGeometry(1.4, 0.05, 0.5), new THREE.MeshBasicMaterial({ color: 0x3a3a30 }), 0, 4.18, -5);
+
+// ===== GLASS TANKS along both walls =====
+const tankSpots = [];
+for (const x of [-5.6, 5.6]) for (const z of [-6, -3, 0, 3, 6]) tankSpots.push([x, z]);
+const SPECIMEN_TANK = [-5.6, 0];
+const FOGGED_TANK = [5.6, 6];
+for (const [x, z] of tankSpots) {
+  addDecor(new THREE.CylinderGeometry(0.72, 0.78, 0.4, 24), metalMat, x, 0.2, z);
+  addDecor(new THREE.CylinderGeometry(0.7, 0.7, 0.25, 24), metalMat, x, 2.72, z);
+  const fogged = x === FOGGED_TANK[0] && z === FOGGED_TANK[1];
+  const glass = addDecor(new THREE.CylinderGeometry(0.6, 0.6, 2.2, 24, 1, true), fogged ? fogGlassMat : glassMat, x, 1.5, z);
+  glass.renderOrder = 2;
+  // invisible collision box so you can climb the tanks
+  addBox(x, 1.42, z, 1.3, 2.84, 1.3, metalMat, 'normal', false);
+}
+const specimenSign = makeSign('SPECIMEN 07', 0.9, 0.22);
+specimenSign.position.set(-4.85, 0.55, 0);
+specimenSign.rotation.y = Math.PI / 2;
+scene.add(specimenSign);
+
+// ===== CLIMBING STUFF =====
+addBox(-2.2, 0.5, -3, 1, 1, 1, crateMat);
+addBox(-2.0, 1.5, -3.7, 1, 1, 1, crateMat);
+addBox(-1.1, 0.4, -4.2, 0.8, 0.8, 0.8, crateMat);
+addBox(-3.6, 1.3, -6.2, 1, 2.6, 1, crateMat);   // tall column
+addBox(3.6, 2.1, -7.6, 0.25, 4.2, 0.25, metalMat); // pole
+addBox(-0.6, 2.1, -7.6, 0.25, 4.2, 0.25, metalMat); // pole
+addBox(0, 2.75, -9.2, 12, 0.15, 1.6, metalMat);    // catwalk along the back wall
+addDecor(new THREE.BoxGeometry(12, 0.05, 0.05), metalMat, 0, 3.35, -8.42); // railing
+
+// ICE platform (slippery) and BOUNCE pad
+addBox(3, 0.9, -3.4, 2.4, 0.2, 2.4, iceMat, 'slippery');
+for (const [lx, lz] of [[2, -2.4], [4, -2.4], [2, -4.4], [4, -4.4]]) addDecor(new THREE.BoxGeometry(0.1, 0.8, 0.1), metalMat, lx, 0.4, lz);
+addBox(-3.5, 0.06, 3.5, 1.3, 0.12, 1.3, bounceMat, 'bouncy');
+const iceSign = makeSign('ICE', 0.6, 0.2, '#9fd8ff'); iceSign.position.set(3, 1.25, -2.15); scene.add(iceSign);
+const padSign = makeSign('BOUNCE', 0.8, 0.2, '#ff7a2e'); padSign.position.set(-3.5, 0.5, 4.3); scene.add(padSign);
+
+// ===== SUBLEVEL DOOR (back wall, red light) =====
+addDecor(new THREE.BoxGeometry(2.2, 2.6, 0.1), M(0x1a0a0c, 0x400000, 0.6), 0, 1.3, -9.95);
+const doorSign = makeSign('SUBLEVELS  B1-B9', 2.0, 0.35, '#ff3b3b', '#140608');
+doorSign.position.set(0, 2.85, -9.93); scene.add(doorSign);
+const hazard = addDecor(new THREE.PlaneGeometry(2.6, 0.3), new THREE.MeshBasicMaterial({ color: 0xffb020 }), 0, 0.003, -9.2);
+hazard.rotation.x = -Math.PI / 2;
+const welcome = makeSign('WOMBROT  ·  THE HATCHERY', 3.2, 0.4);
+welcome.position.set(0, 3.2, 9.99); welcome.rotation.y = Math.PI; scene.add(welcome);
+
+// ===== A HATCHIE built from simple shapes =====
+function makeHatchie() {
+  const g = new THREE.Group();
+  const skin = M(0xf6d3df);
+  const belly = M(0xfbe9ef);
+  const gillMat = M(0xff5f9e, 0xff5f9e, 1.2);
+  const dark = new THREE.MeshBasicMaterial({ color: 0x141a22 });
+  const white = new THREE.MeshBasicMaterial({ color: 0xffffff });
+
+  const head = new THREE.Mesh(new THREE.SphereGeometry(0.22, 24, 16), skin);
+  head.scale.set(1.35, 1, 1.1); head.position.y = 1.25; g.add(head);
+  for (const s of [-1, 1]) {
+    const eye = new THREE.Mesh(new THREE.SphereGeometry(0.026, 12, 8), dark);
+    eye.position.set(0.12 * s, 1.27, 0.22); g.add(eye);
+    const shine = new THREE.Mesh(new THREE.SphereGeometry(0.008, 8, 6), white);
+    shine.position.set(0.12 * s + 0.008, 1.282, 0.245); g.add(shine);
+    for (let i = 0; i < 3; i++) {
+      const gill = new THREE.Mesh(new THREE.CylinderGeometry(0.012, 0.022, 0.22, 8), gillMat);
+      gill.position.set(0.3 * s + 0.05 * s, 1.36 - i * 0.08, -0.02);
+      gill.rotation.z = s * (1.0 + i * 0.35);
+      g.add(gill);
+    }
+  }
+  const torso = new THREE.Mesh(new THREE.CapsuleGeometry(0.13, 0.26, 6, 14), skin);
+  torso.position.y = 0.86; g.add(torso);
+  const bellyM = new THREE.Mesh(new THREE.SphereGeometry(0.1, 16, 12), belly);
+  bellyM.scale.set(0.9, 1.6, 0.5); bellyM.position.set(0, 0.84, 0.1); g.add(bellyM);
+  for (const s of [-1, 1]) {
+    const arm = new THREE.Mesh(new THREE.CapsuleGeometry(0.038, 0.42, 4, 10), skin);
+    arm.position.set(0.24 * s, 0.82, 0.02); arm.rotation.z = s * 0.35; g.add(arm);
+    const hand = new THREE.Mesh(new THREE.SphereGeometry(0.06, 14, 10), skin);
+    hand.scale.set(1, 0.7, 1.1); hand.position.set(0.33 * s, 0.56, 0.04); g.add(hand);
+  }
+  const tail = new THREE.Mesh(new THREE.ConeGeometry(0.08, 0.55, 12), skin);
+  tail.position.set(0, 0.45, -0.08); tail.rotation.x = Math.PI + 0.35; g.add(tail);
+  return g;
+}
+const specimen = makeHatchie();
+specimen.position.set(SPECIMEN_TANK[0], 0.4, SPECIMEN_TANK[1]);
+specimen.rotation.y = Math.PI / 2;
+scene.add(specimen);
+
+// Something inside the fogged tank... a hand that presses on the glass sometimes
+const ghostHand = new THREE.Group();
+const ghostMat = M(0xd9a6b8, 0x3a1020, 0.3);
+const palm = new THREE.Mesh(new THREE.SphereGeometry(0.06, 12, 8), ghostMat);
+palm.scale.set(1, 1.2, 0.4); ghostHand.add(palm);
+for (let i = 0; i < 4; i++) {
+  const f = new THREE.Mesh(new THREE.CapsuleGeometry(0.012, 0.06, 4, 6), ghostMat);
+  f.position.set(-0.04 + i * 0.027, 0.09, 0); ghostHand.add(f);
+}
+ghostHand.position.set(FOGGED_TANK[0] - 0.62, 1.55, FOGGED_TANK[1]);
+ghostHand.rotation.y = -Math.PI / 2;
+ghostHand.visible = false;
+scene.add(ghostHand);
+
+// ===== YOUR HANDS (VR) =====
+function makeHandMesh() {
+  const g = new THREE.Group();
+  const mat = M(0xf6d3df, 0xff5f9e, 0);
+  const palmM = new THREE.Mesh(new THREE.SphereGeometry(0.05, 16, 12), mat);
+  palmM.scale.set(1, 0.65, 1.15); g.add(palmM);
+  for (let i = 0; i < 4; i++) {
+    const f = new THREE.Mesh(new THREE.CapsuleGeometry(0.012, 0.045, 4, 8), mat);
+    f.rotation.x = Math.PI / 2;
+    f.position.set(-0.03 + i * 0.02, -0.005, -0.075);
+    g.add(f);
+  }
+  g.userData.mat = mat;
+  return g;
+}
+const hands = [0, 1].map((i) => {
+  const grip = renderer.xr.getControllerGrip(i);
+  rig.add(grip);
+  const mesh = makeHandMesh();
+  mesh.visible = false;
+  scene.add(mesh);
+  const h = { grip, mesh, src: null, side: '', connected: false, touching: false,
+    anchor: new THREE.Vector3(), normal: new THREE.Vector3(), kind: 'normal', cooldown: 0 };
+  grip.addEventListener('connected', (e) => {
+    h.connected = true; h.src = e.data; h.side = e.data.handedness;
+    if (h.side === 'left') grip.add(vrPanel);
+  });
+  grip.addEventListener('disconnected', () => { h.connected = false; h.touching = false; mesh.visible = false; });
+  return h;
+});
+function buzz(h, strength, ms) {
+  try { h.src && h.src.gamepad && h.src.gamepad.hapticActuators && h.src.gamepad.hapticActuators[0].pulse(strength, ms); } catch (e) { /* no vibration, fine */ }
+}
+
+// Debug panel that sits above your left wrist in VR
+const panelCanvas = document.createElement('canvas');
+panelCanvas.width = 512; panelCanvas.height = 256;
+const panelCtx = panelCanvas.getContext('2d');
+const panelTex = new THREE.CanvasTexture(panelCanvas);
+const vrPanel = new THREE.Mesh(new THREE.PlaneGeometry(0.2, 0.1), new THREE.MeshBasicMaterial({ map: panelTex, transparent: true }));
+vrPanel.position.set(0, 0.05, 0.11);
+vrPanel.rotation.x = -1.05;
+
+// ---------- Collision helper: pushes a ball out of any box it is inside ----------
+const _q = new THREE.Vector3();
+const _d = new THREE.Vector3();
+function pushOut(p, r) {
+  let hit = false, kind = 'normal';
+  const n = new THREE.Vector3();
+  for (let iter = 0; iter < 3; iter++) {
+    let any = false;
+    for (const c of colliders) {
+      _q.copy(p).clamp(c.min, c.max);
+      _d.subVectors(p, _q);
+      const dist = _d.length();
+      if (dist >= r) continue;
+      if (dist > 1e-6) {
+        _d.multiplyScalar((r - dist) / dist);
+      } else {
+        // center is inside the box: push out through the nearest face
+        const f = [p.x - c.min.x, c.max.x - p.x, p.y - c.min.y, c.max.y - p.y, p.z - c.min.z, c.max.z - p.z];
+        const m = Math.min(...f);
+        _d.set(0, 0, 0);
+        if (m === f[0]) _d.x = -(f[0] + r); else if (m === f[1]) _d.x = f[1] + r;
+        else if (m === f[2]) _d.y = -(f[2] + r); else if (m === f[3]) _d.y = f[3] + r;
+        else if (m === f[4]) _d.z = -(f[4] + r); else _d.z = f[5] + r;
+      }
+      p.add(_d); n.add(_d);
+      hit = true; any = true; kind = c.kind;
+    }
+    if (!any) break;
+  }
+  if (hit) n.normalize();
+  return { hit, normal: n, kind };
+}
+
+// ---------- Movement state ----------
+const velocity = new THREE.Vector3();
+const speedSamples = [];
+let wasTouching = false;
+let grounded = false;
+const target = new THREE.Vector3();
+const offset = new THREE.Vector3();
+const tmp = new THREE.Vector3();
+
+// ===== VR ARM MOVEMENT (Gorilla Tag style) =====
+function vrMovement(dt) {
+  rig.updateMatrixWorld(true);
+  offset.set(0, 0, 0);
+  let count = 0;
+  for (const h of hands) {
+    if (!h.connected) continue;
+    h.grip.getWorldPosition(target);
+    h.cooldown -= dt;
+
+    if (h.touching) {
+      const away = tmp.subVectors(target, h.anchor).dot(h.normal);
+      const stretched = target.distanceTo(h.anchor) > 0.35;
+      if (away > CONFIG.releaseDistance || stretched) {
+        h.touching = false; // you lifted your hand off: let go
+      } else {
+        if (h.kind === 'slippery') {
+          // on ice your hand slides, so pushing barely moves you
+          tmp.subVectors(target, h.anchor);
+          tmp.addScaledVector(h.normal, -tmp.dot(h.normal));
+          h.anchor.addScaledVector(tmp, 0.9);
+        }
+        offset.add(tmp.subVectors(h.anchor, target));
+        count++;
+      }
+    }
+    if (!h.touching) {
+      const p = target.clone();
+      const res = pushOut(p, CONFIG.handRadius);
+      if (res.hit && h.cooldown <= 0) {
+        if (res.kind === 'bouncy') {
+          velocity.addScaledVector(res.normal, CONFIG.bounceStrength);
+          h.cooldown = 0.4;
+          buzz(h, 0.9, 80);
+        } else {
+          h.touching = true;
+          h.anchor.copy(p); h.normal.copy(res.normal); h.kind = res.kind;
+          offset.add(tmp.subVectors(p, target));
+          count++;
+          buzz(h, 0.3, 25);
+        }
+      }
+      h.mesh.position.copy(res.hit ? p : target);
+    }
+    if (h.touching) h.mesh.position.copy(h.anchor);
+    h.grip.getWorldQuaternion(h.mesh.quaternion);
+    h.mesh.visible = true;
+    h.mesh.userData.mat.emissiveIntensity = h.touching ? 0.7 : 0;
+  }
+
+  if (count > 0) {
+    offset.divideScalar(count);
+    rig.position.add(offset);
+    speedSamples.push(offset.clone().divideScalar(Math.max(dt, 0.001)));
+    if (speedSamples.length > 6) speedSamples.shift();
+    velocity.set(0, 0, 0);
+    wasTouching = true;
+  } else {
+    if (wasTouching && speedSamples.length) {
+      // you just let go: fling yourself with the speed your arms gave you
+      const avg = new THREE.Vector3();
+      for (const s of speedSamples) avg.add(s);
+      avg.divideScalar(speedSamples.length).multiplyScalar(CONFIG.throwBoost);
+      if (avg.length() > CONFIG.maxSpeed) avg.setLength(CONFIG.maxSpeed);
+      velocity.copy(avg);
+    }
+    wasTouching = false;
+    speedSamples.length = 0;
+    velocity.y -= CONFIG.gravity * dt;
+    rig.position.addScaledVector(velocity, dt);
+  }
+}
+
+// ===== PHONE / PC TEST MODE =====
+const keys = {};
+window.addEventListener('keydown', (e) => { keys[e.code] = true; });
+window.addEventListener('keyup', (e) => { keys[e.code] = false; });
+let yaw = 0, pitch = 0, dragging = false, lastX = 0, lastY = 0;
+let touchWalk = false, touchJump = false;
+renderer.domElement.addEventListener('pointerdown', (e) => { dragging = true; lastX = e.clientX; lastY = e.clientY; });
+window.addEventListener('pointerup', () => { dragging = false; });
+window.addEventListener('pointermove', (e) => {
+  if (!dragging) return;
+  yaw -= (e.clientX - lastX) * 0.005;
+  pitch -= (e.clientY - lastY) * 0.005;
+  pitch = Math.max(-1.3, Math.min(1.3, pitch));
+  lastX = e.clientX; lastY = e.clientY;
+});
+if ('ontouchstart' in window) document.getElementById('touch').style.display = 'flex';
+const bWalk = document.getElementById('bWalk');
+bWalk.addEventListener('pointerdown', (e) => { e.stopPropagation(); touchWalk = true; });
+bWalk.addEventListener('pointerup', () => { touchWalk = false; });
+bWalk.addEventListener('pointerleave', () => { touchWalk = false; });
+document.getElementById('bJump').addEventListener('pointerdown', (e) => { e.stopPropagation(); touchJump = true; });
+
+function flatMovement(dt) {
+  camera.position.set(0, 1.4, 0);
+  camera.rotation.set(pitch, yaw, 0, 'YXZ');
+  const fwd = new THREE.Vector3(-Math.sin(yaw), 0, -Math.cos(yaw));
+  const right = new THREE.Vector3(Math.cos(yaw), 0, -Math.sin(yaw));
+  const move = new THREE.Vector3();
+  if (keys.KeyW || keys.ArrowUp || touchWalk) move.add(fwd);
+  if (keys.KeyS || keys.ArrowDown) move.sub(fwd);
+  if (keys.KeyD || keys.ArrowRight) move.add(right);
+  if (keys.KeyA || keys.ArrowLeft) move.sub(right);
+  if (move.lengthSq() > 0) move.normalize().multiplyScalar(CONFIG.flatWalkSpeed);
+  velocity.x = move.x; velocity.z = move.z;
+  if ((keys.Space || touchJump) && grounded) velocity.y = CONFIG.flatJumpSpeed;
+  touchJump = false;
+  velocity.y -= CONFIG.gravity * dt;
+  rig.position.addScaledVector(velocity, dt);
+}
+
+// ===== BODY COLLISION: a ball at your feet and a ball at your head =====
+const headPos = new THREE.Vector3();
+function bodyCollision() {
+  grounded = false;
+  rig.updateMatrixWorld(true);
+  camera.getWorldPosition(headPos);
+  const balls = [
+    { p: new THREE.Vector3(headPos.x, rig.position.y + 0.25, headPos.z), r: 0.25 },
+    { p: headPos.clone(), r: 0.2 },
+  ];
+  for (const b of balls) {
+    const before = b.p.clone();
+    const res = pushOut(b.p, b.r);
+    if (!res.hit) continue;
+    rig.position.add(b.p.sub(before));
+    const vn = velocity.dot(res.normal);
+    if (vn < 0) {
+      if (res.kind === 'bouncy' && vn < -1.5) velocity.addScaledVector(res.normal, -vn + CONFIG.bounceStrength * 0.7);
+      else velocity.addScaledVector(res.normal, -vn);
+    }
+    if (res.normal.y > 0.6) {
+      grounded = true;
+      if (res.kind !== 'slippery') { velocity.x *= 0.85; velocity.z *= 0.85; }
+    }
+  }
+}
+
+// ---------- Creepy little things that happen in the room ----------
+let nextHandTime = 6;
+function animateWorld(t) {
+  // flickering lamp
+  if (Math.random() < 0.008) { lamp.intensity = CONFIG.lampBrightness * 0.15; lampPanelMat.color.setHex(0x44403a); }
+  else { lamp.intensity += (CONFIG.lampBrightness - lamp.intensity) * 0.15; if (lamp.intensity > CONFIG.lampBrightness * 0.8) lampPanelMat.color.setHex(0xfff1d6); }
+  // the specimen floats in its tank
+  specimen.position.y = 0.4 + Math.sin(t * 0.8) * 0.03;
+  specimen.rotation.z = Math.sin(t * 0.5) * 0.03;
+  // red door light pulses
+  redLight.intensity = 6 + Math.sin(t * 2) * 3;
+  // the hand in the fogged tank
+  if (t > nextHandTime) { ghostHand.visible = true; if (t > nextHandTime + 1.4) { ghostHand.visible = false; nextHandTime = t + 8 + Math.random() * 10; } }
+}
+
+// ---------- Debug info ----------
+let frames = 0, fpsTimer = 0, fps = 0;
+function updateDebug(dt) {
+  frames++; fpsTimer += dt;
+  if (fpsTimer < 0.5) return;
+  fps = Math.round(frames / fpsTimer); frames = 0; fpsTimer = 0;
+  const handText = hands.map((h) => `${h.side ? h.side[0].toUpperCase() : '?'}:${h.connected ? (h.touching ? 'GRAB' : 'free') : '-'}`).join('  ');
+  const lastErr = errors.length ? errors[errors.length - 1].slice(0, 60) : 'none';
+  const lines = [
+    'WOMBROT v0.1',
+    `FPS ${fps}   height ${rig.position.y.toFixed(2)}m`,
+    `hands ${handText}`,
+    `errors: ${lastErr}`,
+  ];
+  debugEl.textContent = lines.join('\n');
+  panelCtx.fillStyle = 'rgba(11,18,22,0.9)'; panelCtx.fillRect(0, 0, 512, 256);
+  panelCtx.strokeStyle = errors.length ? '#ff3b3b' : '#4fe0c8'; panelCtx.lineWidth = 6; panelCtx.strokeRect(3, 3, 506, 250);
+  panelCtx.fillStyle = '#eef4f6'; panelCtx.font = 'bold 30px monospace';
+  lines.forEach((l, i) => { panelCtx.fillStyle = i === 3 && errors.length ? '#ff8fa0' : '#eef4f6'; panelCtx.fillText(l, 18, 50 + i * 56); });
+  panelTex.needsUpdate = true;
+}
+
+// ===== MAIN LOOP: runs every frame =====
+const clock = new THREE.Clock();
+renderer.setAnimationLoop(() => {
+  const dt = Math.min(clock.getDelta(), 1 / 30);
+  const t = clock.elapsedTime;
+  if (renderer.xr.isPresenting) vrMovement(dt);
+  else flatMovement(dt);
+  bodyCollision();
+  if (rig.position.y < -5) { rig.position.copy(SPAWN); velocity.set(0, 0, 0); } // fell out? respawn
+  animateWorld(t);
+  updateDebug(dt);
+  renderer.render(scene, camera);
+});
+</script>
+</body>
+</html>
